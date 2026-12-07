@@ -1,0 +1,31 @@
+{
+    "name": "screen---kiddo",
+    "description": "Screen for the kidDo handheld (320x240 ST7789, MakeCode's 160x120 doubled), using kidDo's own driver from the codal-kiddo CODAL library",
+    "files": [
+        "screen.cpp",
+        "panic.cpp",
+        "image.cpp",
+        "image.ts",
+        "screenimage.ts",
+        "text.ts",
+        "frame.ts",
+        "shims.d.ts",
+        "fieldeditors.ts",
+        "targetoverrides.ts",
+        "ns.ts",
+        "image.d.ts",
+        "pxtparts.json",
+        "imagesoverrides.jres",
+        "imagesoverrides.ts",
+        "font12.jres"
+    ],
+    "dependencies": {
+        "core": "file:../core"
+    },
+    "codal": {
+        "libraries": [
+            "rc-kid/codal-kiddo#v0.2.0"
+        ]
+    },
+    "additionalFilePath": "../screen"
+}
