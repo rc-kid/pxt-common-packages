@@ -1,3 +1,5 @@
+// This file is core/hf2.h with a bigger HF2 buffer for the flash mode in this package's hf2.cpp (marked 'flash
+// mode'). Keep it in sync with core/hf2.h; see UPSTREAMING.md.
 #ifndef DEVICE_HF2_H
 #define DEVICE_HF2_H
 
@@ -6,8 +8,9 @@
 #include "HID.h"
 #include "uf2hid.h"
 
-// 260 bytes needed for biggest JD packets (with overheads)
-#define HF2_BUF_SIZE 260
+// flash mode: 268 for WRITE_FLASH_PAGE (8-byte header, 4-byte address, 256-byte page); with 260 the command trips
+// usb_assert in the USB interrupt and the board hangs, next largest are JD packets (260)
+#define HF2_BUF_SIZE 268
 
 typedef struct {
     uint16_t size;

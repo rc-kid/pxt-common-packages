@@ -11,6 +11,117 @@
 
 #include "uf2format.h"
 
+// ---------------------------------------------------------------------------------------------------------------------
+// The RP2040/RP2350 boot ROM speaks only USB mass storage and PICOBOOT, so the editor's HF2 flashing (pxtlib/hf2.ts)
+// never finds a bootloader. The runtime acts as one instead:
+// - RESET_INTO_BOOTLOADER marks flash mode in a watchdog scratch register (it survives the reset) and reboots;
+// - at start-up, platform_init() calls rp_flash_mode_run() before the game would start. With the mark set, it clears
+//   it (so that a reset starts the game again), doesn't start the game and serves HF2 as a bootloader;
+// - WRITE_FLASH_PAGE writes the blocks a 4 KB sector at a time, skipping data that is already there. The runtime
+//   (everything below the program, i.e. the code running now) can't change: a block that would change it is refused,
+//   and the editor then saves the .uf2 instead (copy it to the boot ROM's drive);
+// - RESET_INTO_APP writes the last sector, answers, and starts the new game without a reboot: the runtime is the same,
+//   only the program changed. So the board stays on USB and the editor's reconnect finds it (after a reboot, the
+//   editor's retries and the browser's USB 'connect' event raced and the editor gave up). Outside the flash mode
+//   RESET_INTO_APP reboots.
+// ---------------------------------------------------------------------------------------------------------------------
+
+#include "pico.h"
+#include "hardware/address_mapped.h"
+#include "hardware/flash.h"
+#include "hardware/regs/addressmap.h"
+#include "hardware/structs/psm.h"
+#include "hardware/structs/watchdog.h"
+
+#ifdef PICO_FLASH_SIZE_BYTES
+#define RP_FLASH_SIZE PICO_FLASH_SIZE_BYTES
+#else
+#define RP_FLASH_SIZE (2 * 1024 * 1024)
+#endif
+#define RP_FLASH_PAGE_SIZE 256
+
+// watchdog scratch registers 0..3 are free for applications (the boot ROM and pico-sdk use 4..7)
+#define RP_FLASH_MODE_SCRATCH 0
+#define RP_FLASH_MODE_MAGIC 0x46324648 // "HF2F"
+
+static bool rpFlashMode = false;
+static volatile bool rpFlashDone = false; // RESET_INTO_APP came: start the (new) game
+// the sector being written (its XIP address, 0 if none), in RAM
+static uint32_t rpSectorAddr = 0;
+static bool rpSectorDirty = false;
+static uint8_t *rpSector = NULL;
+
+// Resets the whole chip, keeping the watchdog scratch registers. What pico-sdk's watchdog_reboot(0, 0, 0) does
+// (this build doesn't link hardware_watchdog).
+static void rp_reboot() {
+    hw_clear_bits(&watchdog_hw->ctrl, WATCHDOG_CTRL_ENABLE_BITS);
+    watchdog_hw->scratch[4] = 0; // no reboot request for the boot ROM
+    hw_set_bits(&psm_hw->wdsel, PSM_WDSEL_BITS & ~(PSM_WDSEL_ROSC_BITS | PSM_WDSEL_XOSC_BITS));
+    hw_set_bits(&watchdog_hw->ctrl, WATCHDOG_CTRL_TRIGGER_BITS);
+    while (1) {
+    }
+}
+
+// Erases and programs one sector. Runs from RAM, and must be called with interrupts disabled: the sector may hold the
+// end of the runtime (unchanged, but erased for a moment), so no code may run from it meanwhile.
+static void __no_inline_not_in_flash_func(rp_program_sector)(uint32_t offset, const uint8_t *data) {
+    flash_range_erase(offset, FLASH_SECTOR_SIZE);
+    flash_range_program(offset, data, FLASH_SECTOR_SIZE);
+}
+
+static void rp_commit_sector() {
+    if (!rpSectorAddr || !rpSectorDirty)
+        return;
+    target_disable_irq();
+    rp_program_sector(rpSectorAddr - XIP_BASE, rpSector);
+    target_enable_irq();
+    rpSectorDirty = false;
+}
+
+// WRITE_FLASH_PAGE in flash mode, returns an HF2 status.
+static int rp_write_page(uint32_t addr, const uint8_t *data) {
+    if (addr % RP_FLASH_PAGE_SIZE || addr < XIP_BASE || addr + RP_FLASH_PAGE_SIZE > XIP_BASE + RP_FLASH_SIZE)
+        return HF2_STATUS_INVALID_STATE;
+    uint32_t sector = addr & ~(uint32_t)(FLASH_SECTOR_SIZE - 1);
+    if (sector != rpSectorAddr) {
+        rp_commit_sector();
+        memcpy(rpSector, (const void *)sector, FLASH_SECTOR_SIZE);
+        rpSectorAddr = sector;
+    }
+    uint8_t *dst = rpSector + (addr - sector);
+    if (memcmp(dst, data, RP_FLASH_PAGE_SIZE) == 0)
+        return HF2_STATUS_OK;
+    // the runtime, the code running now, ends where the program begins
+    if (addr < (uint32_t)pxt::bytecode) {
+        DMESG("flash mode: block at %p would change the runtime, refused", (void *)addr);
+        return HF2_STATUS_INVALID_STATE;
+    }
+    memcpy(dst, data, RP_FLASH_PAGE_SIZE);
+    rpSectorDirty = true;
+    return HF2_STATUS_OK;
+}
+
+namespace pxt {
+// From platform_init(), before the game starts: in flash mode, doesn't return (the HF2 interface does the rest).
+void rp_flash_mode_run() {
+    if (watchdog_hw->scratch[RP_FLASH_MODE_SCRATCH] != RP_FLASH_MODE_MAGIC)
+        return;
+    watchdog_hw->scratch[RP_FLASH_MODE_SCRATCH] = 0;
+    rpSector = (uint8_t *)app_alloc(FLASH_SECTOR_SIZE);
+    rpFlashMode = true;
+    DMESG("flash mode");
+    while (!rpFlashDone)
+        fiber_sleep(10);
+    // exec_binary() set these up from the old program before platform_init(); redo them for the new one (the old ones
+    // are left behind, app_alloc() memory isn't freed)
+    globals = (TValue *)app_alloc(sizeof(TValue) * getNumGlobals());
+    memset(globals, 0, sizeof(TValue) * getNumGlobals());
+    globals[0] = (TValue)&globals;
+    initPerfCounters();
+    DMESG("flash mode: done, starting the game");
+}
+} // namespace pxt
+
 static void *stackCopy;
 static uint32_t stackSize;
 
@@ -355,9 +466,16 @@ int HF2::endpointRequest() {
         return sendResponseWithData(uf2_info(), strlen(uf2_info()));
 
     case HF2_CMD_BININFO:
-        resp->bininfo.mode = HF2_MODE_USERSPACE;
-        resp->bininfo.flash_page_size = 0;
-        resp->bininfo.flash_num_pages = 0;
+        // flash mode: a bootloader, with the flash geometry
+        if (rpFlashMode) {
+            resp->bininfo.mode = HF2_MODE_BOOTLOADER;
+            resp->bininfo.flash_page_size = RP_FLASH_PAGE_SIZE;
+            resp->bininfo.flash_num_pages = RP_FLASH_SIZE / RP_FLASH_PAGE_SIZE;
+        } else {
+            resp->bininfo.mode = HF2_MODE_USERSPACE;
+            resp->bininfo.flash_page_size = 0;
+            resp->bininfo.flash_num_pages = 0;
+        }
         resp->bininfo.max_message_size = sizeof(pkt.buf);
         resp->bininfo.uf2_family = PXT_UF2_FAMILY;
         return sendResponse(sizeof(resp->bininfo));
@@ -367,29 +485,33 @@ int HF2::endpointRequest() {
         target_reset();
         break;
 
-#ifdef QUICK_BOOT
+    // flash mode: the resets and the flashing (instead of QUICK_BOOT and the handover to a UF2 bootloader)
     case HF2_CMD_RESET_INTO_APP:
-        QUICK_BOOT(1);
-        NVIC_SystemReset();
+        watchdog_hw->scratch[RP_FLASH_MODE_SCRATCH] = 0;
+        if (!rpFlashMode)
+            rp_reboot();
+        rp_commit_sector();
+        rpFlashMode = false; // BININFO says application from now on
+        rpFlashDone = true;  // rp_flash_mode_run() returns and the game starts
         break;
     case HF2_CMD_RESET_INTO_BOOTLOADER:
-        QUICK_BOOT(0);
-        NVIC_SystemReset();
+        watchdog_hw->scratch[RP_FLASH_MODE_SCRATCH] = RP_FLASH_MODE_MAGIC;
+        rp_reboot();
         break;
-#else
-    case HF2_CMD_RESET_INTO_APP:
-        NVIC_SystemReset();
-        break;
-    // reset into bootloader not supported
-#endif
-
-#if USB_HANDOVER
     case HF2_CMD_START_FLASH:
-        sendResponse(0);
-        hf2_handover(in->ep);
-        usb_assert(0); // should not be reached
+        // the editor then asks for RESET_INTO_BOOTLOADER
+        if (!rpFlashMode)
+            resp->status16 = HF2_STATUS_INVALID_CMD;
         break;
-#endif
+    case HF2_CMD_WRITE_FLASH_PAGE:
+        if (!rpFlashMode) {
+            resp->status16 = HF2_STATUS_INVALID_STATE;
+            break;
+        }
+        checkDataSize(write_flash_page, RP_FLASH_PAGE_SIZE);
+        resp->status16 =
+            rp_write_page(cmd->write_flash_page.target_addr, (const uint8_t *)cmd->write_flash_page.data);
+        break;
 
     case HF2_CMD_WRITE_WORDS:
         checkDataSize(write_words, cmd->write_words.num_words << 2);

@@ -32,6 +32,9 @@ static void initRandomSeed() {
 
 void deepSleep() {}
 
+// hf2.cpp (this package's copy): HF2 flash mode
+void rp_flash_mode_run();
+
 void platform_init() {
     initRandomSeed();
 
@@ -41,6 +44,9 @@ void platform_init() {
         pwr->setDigitalValue(1);
         target_wait_us(50 * 1000);
     }
+
+    // after the editor's RESET_INTO_BOOTLOADER: serve the flashing first (returns at RESET_INTO_APP, then the new game starts)
+    rp_flash_mode_run();
 }
 
 #if defined(PICO_RP2350) && PICO_RP2350
