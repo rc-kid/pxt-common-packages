@@ -34,12 +34,14 @@ uint32_t rgb565x2(uint8_t r, uint8_t g, uint8_t b) {
     return c | (c << 16);
 }
 
+// Set only once the display is ready: the hardware's start-up lets other fibers run (its waits yield), and one that
+// draws meanwhile comes here too (and waits in kiddo_codal::initialize()).
 void initialize() {
     if (initialized)
         return;
-    initialized = true;
     kiddo_codal::initialize();
     kiddo_codal::display::enable(0, 0, kiddo_codal::display::WIDTH, kiddo_codal::display::HEIGHT, true);
+    initialized = true;
 }
 
 // Display update callback, called from update() and then from the display's DMA interrupt. Display column 2k and
@@ -112,6 +114,21 @@ void updateScreen(Image_ img) {
 //% expose
 void updateStats(String msg) {
     DMESG("stats: %s", msg->getUTF8Data());
+}
+
+void kiddoDrawPanicFrame(uint8_t const *pixels, uint8_t const *rgb888);
+
+// For the flashing's screen (panic.cpp), from the USB interrupt, where the display's DMA interrupt can't come: lets the
+// game's frame in progress finish (by polling), then draws the given frame the same way, into the display as the game
+// left it. Does nothing if the screen was never used.
+void kiddoDrawFlashModeFrame(uint8_t const *pixels, uint8_t const *rgb888) {
+    if (!initialized)
+        return;
+    kiddo_codal::display::waitBlocking();
+    for (int i = 0; i < 16; ++i)
+        nextPalette[i] = rgb565x2(rgb888[i * 3], rgb888[i * 3 + 1], rgb888[i * 3 + 2]);
+    startFrame(pixels);
+    kiddo_codal::display::updateBlocking(renderColumn);
 }
 
 // For the panic screen (panic.cpp), after kiddo_codal::stopForPanic(): draws a frame in MakeCode's image format with

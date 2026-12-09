@@ -3,10 +3,12 @@
 #include "kiddo_codal.h"
 
 // Panic screen for the kidDo handheld: the sad face and the panic code of the stock panic screen (screen---st7735),
-// drawn through kidDo's display driver. The driver's DMA is polled, so this works from any context.
+// drawn through kidDo's display driver. The driver's DMA is polled, so this works from any context. Also the flash
+// mode's screen, drawn the same way.
 
 namespace pxt {
 void kiddoDrawPanicFrame(uint8_t const *pixels, uint8_t const *rgb888);
+void kiddoDrawFlashModeFrame(uint8_t const *pixels, uint8_t const *rgb888);
 }
 
 namespace _pxt_panic {
@@ -75,6 +77,45 @@ static void drawPanic(int code) {
     x += 24;
     drawNumber((code / 1) % 10, x, y, 2);
     pxt::kiddoDrawPanicFrame(panicScreen, panicPalette);
+}
+
+// The flash mode's screen (see core---rp2040/hf2.cpp): a download arrow over a tray, shown while the editor flashes
+// the device. The display keeps it during the flashing, when nothing can draw.
+
+// black, then the arrow's light blue
+static const uint8_t flashModePalette[48] = {
+    0x00, 0x00, 0x00, 0x40, 0xb0, 0xff,
+};
+
+static void fillRect(int x, int y, int w, int h, uint8_t c) {
+    for (int xx = x; xx < x + w; ++xx)
+        for (int yy = y; yy < y + h; ++yy)
+            setPixel(xx, yy, c);
+}
+
+static void drawFlashMode() {
+    memset(panicScreen, 0, sizeof(panicScreen));
+    // the arrow: a shaft and a head narrowing to a point
+    fillRect(72, 18, 16, 36, 1);
+    for (int i = 0; i < 24; ++i)
+        fillRect(56 + i, 54 + i, 48 - 2 * i, 1, 1);
+    // the tray: a bottom and two sides
+    fillRect(36, 96, 88, 8, 1);
+    fillRect(36, 76, 8, 20, 1);
+    fillRect(116, 76, 8, 20, 1);
+    pxt::kiddoDrawFlashModeFrame(panicScreen, flashModePalette);
+}
+
+// The flashing's board hooks (core---rp2040/hf2.cpp). Before the RAM flasher: the arrow. Audio is left alone: its DMA
+// runs dry without the interrupt and the codec gets no more samples.
+extern "C" void rp_flasher_board_enter() {
+    drawFlashMode();
+}
+
+// In the RAM flasher: the IO MCU cuts the power if its power-down request isn't acknowledged, and the flasher runs with
+// interrupts disabled, without the tick that does it otherwise.
+extern "C" void __no_inline_not_in_flash_func(rp_flasher_board_poll)() {
+    kiddo_codal::flasherPoll();
 }
 
 // the board may add to the panic screen (interrupts are enabled, no fiber runs)

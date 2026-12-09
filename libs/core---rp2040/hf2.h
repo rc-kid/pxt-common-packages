@@ -1,5 +1,5 @@
-// This file is core/hf2.h with a bigger HF2 buffer for the flash mode in this package's hf2.cpp (marked 'flash
-// mode'). Keep it in sync with core/hf2.h; see UPSTREAMING.md.
+// This file is core/hf2.h with a bigger HF2 buffer for the flashing (rp_flasher.cpp: WRITE_FLASH_PAGE). Keep it in
+// sync with core/hf2.h; see UPSTREAMING.md.
 #ifndef DEVICE_HF2_H
 #define DEVICE_HF2_H
 
